@@ -3814,119 +3814,79 @@ intptr_t GetVariableOffset(compat::Interpreter& I, Decl* D,
     auto GD = GlobalDecl(VD);
     std::string mangledName;
     compat::maybeMangleDeclName(GD, mangledName);
-    void* address = llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(
-        mangledName.c_str());
+    // A symbol that a loaded binary exports keeps its real address.
+    if (void* address = llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(
+            mangledName.c_str()))
+      return (intptr_t)address;
 
-    // Instantiate an available inline definition before a lookup falls back
-    // to the heavier library symbol resolution. Leave externally supplied
-    // template variables on the normal lookup path, including explicit
-    // instantiation declarations. This address request odr-uses this member,
-    // not the other member definitions.
-    if (!address && !VD->hasInit()) {
+    // Find the definition in the AST. Taking the address odr-uses this
+    // member, which in compiled C++ instantiates its definition, and only
+    // its definition [temp.inst]. Sema keeps the definition of an explicit
+    // instantiation declaration external, except for constants.
+    if (!VD->hasInit()) {
       if (VarDecl* Def = VD->getDefinition(); Def && Def->hasInit()) {
         VD = Def;
-      } else if (VarDecl* Pattern = VD->getTemplateInstantiationPattern()) {
-        const VarDecl* PatternDef = Pattern->getDefinition();
-        if (PatternDef &&
-            (PatternDef->isInline() || PatternDef->isConstexpr()) &&
-            VD->getTemplateSpecializationKindForInstantiation() !=
-                TSK_ExplicitInstantiationDeclaration) {
-          {
-            compat::SynthesizingCodeRAII RAII(&I);
-            I.getSema().InstantiateVariableDefinition(SourceLocation(), VD);
-          }
-          if (VarDecl* Def = VD->getDefinition())
-            VD = Def;
-        }
-      }
-    }
-
-    // A const variable whose constant initializer is in the AST: serve the
-    // evaluated value before the JIT lookup. This must stay *after* the
-    // search in the loaded binaries above: a symbol that a binary does
-    // export keeps its real address. A missed lookup falls through to the
-    // symbol autoloader, which scans and parses every library on the
-    // search path, even for members that can be resolved from the AST.
-    if (!address) {
-      const VarDecl* InitVD = VD->hasInit() ? VD : VD->getDefinition();
-      if (InitVD && InitVD->hasInit() &&
-          !InitVD->getType().isVolatileQualified() &&
-          (InitVD->isConstexpr() || InitVD->getType().isConstQualified())) {
-        if (const APValue* val = InitVD->evaluateValue()) {
-          if (InitVD->getType()->isIntegralOrEnumerationType())
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            return reinterpret_cast<intptr_t>(val->getInt().getRawData());
-          if (intptr_t ArrAddr = MaterializeConstArrayValue(
-                  C, InitVD, *val, getInterpInfo(&I).ConstArrayValueStore))
-            return ArrAddr;
-        }
-      }
-    }
-
-    // Non-integral constexpr members (e.g. std::string_view) need real
-    // storage. Emit an available discardable-ODR definition before asking
-    // the JIT for its address, rather than searching libraries for a symbol
-    // whose definition is still deferred. The helper's transaction must
-    // commit before the lookup below.
-    bool EmittedBeforeLookup = false;
-    if (!address && VD->getDefinition() &&
-        !getInterpInfo(&I).MaterializedODRVariables.contains(
-            VD->getCanonicalDecl()) &&
-        C.GetGVALinkageForVariable(VD) == GVA_DiscardableODR)
-      EmittedBeforeLookup = EmitVariableViaOdrUse(I, VD);
-
-    // Leave the emitted definition to the final lookup below: inside an open
-    // transaction (e.g. ROOT's) it is not committed yet, so looking it up
-    // here would miss and invoke the autoloader.
-    if (!address && !EmittedBeforeLookup)
-      address = I.getAddressOfGlobal(GD);
-    if (!address) {
-      if (!VD->hasInit()) {
-        // The initializer feeding the constexpr fast path below may live on
-        // an already-parsed out-of-line definition (a non-template class's
-        // static data member, e.g. std::partial_ordering::less): prefer it,
-        // with no Sema work at all. Only a variable instantiated from a
-        // template can need Sema::InstantiateVariableDefinition — and
-        // without an instantiation pattern that call dereferences a null
-        // VarDecl in release builds.
-        if (VarDecl* Def = VD->getDefinition()) {
-          VD = Def;
-        } else if (VD->getTemplateInstantiationPattern()) {
+      } else if (VD->getTemplateInstantiationPattern()) {
+        {
           compat::SynthesizingCodeRAII RAII(&I);
           I.getSema().InstantiateVariableDefinition(SourceLocation(), VD);
-          if (VarDecl* Inst = VD->getDefinition())
-            VD = Inst;
         }
-      }
-      if (VD->hasInit() &&
-          (VD->isConstexpr() || VD->getType().isConstQualified())) {
-        if (const APValue* val = VD->evaluateValue()) {
-          if (VD->getType()->isIntegralOrEnumerationType()) {
-            return (intptr_t)val->getInt().getRawData();
-          }
-        }
+        if (VarDecl* Def = VD->getDefinition())
+          VD = Def;
       }
     }
-    if (!address && !EmittedBeforeLookup) {
-      auto Linkage = C.GetGVALinkageForVariable(VD);
-      // Odr-use emission only for discardable-ODR entities (inline/constexpr
-      // statics) — the class the used-list crash traced to. Internal-linkage
-      // variables cannot be odr-used from a later PTU (module-local symbol:
-      // the reference duplicates or misses the entity), and an
-      // available-externally definition would not be emitted by a mere
-      // reference; both stay on the stock UsedAttr path.
-      if (isDiscardableGVALinkage(Linkage) &&
-          (Linkage != GVA_DiscardableODR || !EmitVariableViaOdrUse(I, VD)))
-        ForceCodeGen(VD, I);
+
+    // Serve constants from the evaluated initializer. In-class initialized
+    // static members like TString::kNPOS are exported by no binary.
+    const VarDecl* InitVD = VD->hasInit() ? VD : VD->getDefinition();
+    if (InitVD && InitVD->hasInit() &&
+        !InitVD->getType().isVolatileQualified() &&
+        (InitVD->isConstexpr() || InitVD->getType().isConstQualified())) {
+      if (const APValue* val = InitVD->evaluateValue()) {
+        if (InitVD->getType()->isIntegralOrEnumerationType())
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+          return reinterpret_cast<intptr_t>(val->getInt().getRawData());
+        if (intptr_t ArrAddr = MaterializeConstArrayValue(
+                C, InitVD, *val, getInterpInfo(&I).ConstArrayValueStore))
+          return ArrAddr;
+      }
     }
+
+    // Decide once, from the definition's linkage, who provides the storage.
+    // Every TU that odr-uses a discardable-ODR definition (an inline
+    // variable, an implicit instantiation) emits its own copy, so emit ours
+    // instead of searching libraries for one. Anything else belongs to some
+    // binary, and the lookup may legitimately autoload it.
+    VarDecl* Def = VD->getDefinition();
+    const GVALinkage Linkage =
+        Def ? C.GetGVALinkageForVariable(Def) : GVA_StrongExternal;
+    auto& Materialized = getInterpInfo(&I).MaterializedODRVariables;
+    const VarDecl* Canon = VD->getCanonicalDecl();
+    bool Emitted = false;
+    if (Def && Linkage == GVA_DiscardableODR) {
+      if (!Materialized.contains(Canon)) {
+        Emitted = EmitVariableViaOdrUse(I, Def);
+        if (!Emitted)
+          ForceCodeGen(Def, I);
+      }
+    } else if (void* address = I.getAddressOfGlobal(GD)) {
+      return (intptr_t)address;
+    } else if (Def && isDiscardableGVALinkage(Linkage)) {
+      // Internal-linkage variables cannot be odr-used from a later PTU (the
+      // reference duplicates or misses the entity), and a mere reference
+      // does not emit an available-externally definition: keep both on the
+      // UsedAttr path.
+      ForceCodeGen(Def, I);
+    }
+
     auto VDAorErr = compat::getSymbolAddress(I, StringRef(mangledName));
     if (!VDAorErr) {
       llvm::logAllUnhandledErrors(VDAorErr.takeError(), llvm::errs(),
                                   "Failed to GetVariableOffset:");
       return 0;
     }
-    if (EmittedBeforeLookup)
-      getInterpInfo(&I).MaterializedODRVariables.insert(VD->getCanonicalDecl());
+    if (Emitted)
+      Materialized.insert(Canon);
     return (intptr_t)jitTargetAddressToPointer<void*>(VDAorErr.get());
   }
 

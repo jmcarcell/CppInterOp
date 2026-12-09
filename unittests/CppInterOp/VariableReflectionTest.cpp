@@ -21,6 +21,10 @@
 #if __has_include("llvm/ExecutionEngine/Orc/SymbolLookupSet.h")
 #include "llvm/ExecutionEngine/Orc/SymbolLookupSet.h"
 #endif
+// ... and absoluteSymbols.
+#if __has_include("llvm/ExecutionEngine/Orc/AbsoluteSymbols.h")
+#include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
+#endif
 
 #include "gtest/gtest.h"
 
@@ -653,6 +657,130 @@ TYPED_TEST(CPPINTEROP_TEST_MODE,
   ASSERT_FALSE(Cpp::unwrap<VarDecl>(Cpp::GetNamed("outOfLine", Klass))
                    ->isThisDeclarationADefinition());
   Check("outOfLine", 2.5);
+}
+
+TYPED_TEST(CPPINTEROP_TEST_MODE,
+           VariableReflection_GetVariableOffset_NonInlineTemplateNoAutoload) {
+#ifdef __EMSCRIPTEN__
+  GTEST_SKIP() << "This test observes native ORC symbol lookup";
+#endif
+  // A non-inline static member of a class template: its implicit
+  // instantiation is discardable-ODR too, so no library can be expected to
+  // provide it. Only the member whose address is taken is instantiated.
+  TestFixture::CreateInterpreter({"-std=c++17"});
+  ASSERT_EQ(Cpp::Declare(R"(
+    template <class T> struct NonInlineProbe {
+      static double value;
+      static double unused;
+    };
+    template <class T> double NonInlineProbe<T>::value = 2.5;
+    template <class T> double NonInlineProbe<T>::unused = T::missing;
+  )"),
+            0);
+  Cpp::DeclRef Klass = Cpp::InstantiateTemplate(
+      Cpp::GetNamed("NonInlineProbe"),
+      {{Interp->getCI()->getASTContext().IntTy.getAsOpaquePtr()}});
+  ASSERT_TRUE(Klass);
+  Cpp::DeclRef Member = Cpp::GetNamed("value", Klass);
+  ASSERT_TRUE(Member);
+
+  auto* Jit = compat::getExecutionEngine(*Interp);
+  ASSERT_TRUE(Jit);
+  std::string MangledName;
+  compat::maybeMangleDeclName(GlobalDecl(Cpp::unwrap<VarDecl>(Member)),
+                              MangledName);
+  auto& Recorder = Jit->getMainJITDylib().addGenerator(
+      std::make_unique<MemberLookupRecorder>(
+          Jit->mangleAndIntern(MangledName)));
+  intptr_t Address = Cpp::GetVariableOffset(Member);
+  ASSERT_NE(Address, 0);
+  EXPECT_EQ(Recorder.getMisses(), 0U);
+  EXPECT_EQ(Cpp::GetVariableOffset(Member), Address);
+  EXPECT_EQ(Recorder.getMisses(), 0U);
+
+  Cpp::DeclRef Unused = Cpp::GetNamed("unused", Klass);
+  ASSERT_TRUE(Unused);
+  EXPECT_FALSE(Cpp::unwrap<VarDecl>(Unused)->getDefinition());
+
+  if (TypeParam::isOutOfProcess)
+    return;
+  EXPECT_TRUE(
+      Cpp::Evaluate(("(__INTPTR_TYPE__)&NonInlineProbe<int>::value == " +
+                     std::to_string(Address))
+                        .c_str())
+          .unbox<bool>());
+  EXPECT_TRUE(Cpp::Evaluate("NonInlineProbe<int>::value == 2.5").unbox<bool>());
+}
+
+TYPED_TEST(CPPINTEROP_TEST_MODE,
+           VariableReflection_GetVariableOffset_ExternTemplateUsesProvider) {
+#ifdef __EMSCRIPTEN__
+  GTEST_SKIP() << "This test defines a native ORC symbol";
+#endif
+  if (TypeParam::isOutOfProcess)
+    GTEST_SKIP() << "This test provides the symbol from the host process";
+  // An explicit instantiation declaration promises the definition in some
+  // binary: the provided symbol must be used, not a copy of our own.
+  TestFixture::CreateInterpreter({"-std=c++17"});
+  ASSERT_EQ(Cpp::Declare(R"(
+    template <class T> struct ExternProbe { static double value; };
+    template <class T> double ExternProbe<T>::value = 2.5;
+    extern template struct ExternProbe<int>;
+  )"),
+            0);
+  Cpp::DeclRef Klass = Cpp::InstantiateTemplate(
+      Cpp::GetNamed("ExternProbe"),
+      {{Interp->getCI()->getASTContext().IntTy.getAsOpaquePtr()}});
+  ASSERT_TRUE(Klass);
+  Cpp::DeclRef Member = Cpp::GetNamed("value", Klass);
+  ASSERT_TRUE(Member);
+
+  auto* Jit = compat::getExecutionEngine(*Interp);
+  ASSERT_TRUE(Jit);
+  llvm::orc::JITDylibSP Process = Jit->getProcessSymbolsJITDylib();
+  if (!Process)
+    GTEST_SKIP() << "No process symbols library to provide the symbol from";
+  std::string MangledName;
+  compat::maybeMangleDeclName(GlobalDecl(Cpp::unwrap<VarDecl>(Member)),
+                              MangledName);
+  static double Provided = 4.5;
+  llvm::orc::SymbolMap Symbols;
+  Symbols[Jit->mangleAndIntern(MangledName)] = {
+      llvm::orc::ExecutorAddr::fromPtr(&Provided),
+      llvm::JITSymbolFlags::Exported};
+  ASSERT_FALSE(
+      llvm::errorToBool(Process->define(llvm::orc::absoluteSymbols(Symbols))));
+
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  EXPECT_EQ(Cpp::GetVariableOffset(Member),
+            reinterpret_cast<intptr_t>(&Provided));
+}
+
+TYPED_TEST(CPPINTEROP_TEST_MODE,
+           VariableReflection_GetVariableOffset_AlreadyEmittedKeepsAddress) {
+#ifdef __EMSCRIPTEN__
+  GTEST_SKIP() << "This test compares native JIT addresses";
+#endif
+  if (TypeParam::isOutOfProcess)
+    GTEST_SKIP() << "This test evaluates expressions in the executor";
+  // User code already emitted the inline member; emitting it again must not
+  // give it a second address.
+  TestFixture::CreateInterpreter({"-std=c++17"});
+  ASSERT_EQ(Cpp::Declare(R"(
+    struct EmittedProbe { static constexpr double value = 3.5; };
+    const void* EmittedProbeAddress = &EmittedProbe::value;
+  )"),
+            0);
+  Cpp::DeclRef Klass = Cpp::GetNamed("EmittedProbe");
+  ASSERT_TRUE(Klass);
+  Cpp::DeclRef Member = Cpp::GetNamed("value", Klass);
+  ASSERT_TRUE(Member);
+  intptr_t Address = Cpp::GetVariableOffset(Member);
+  ASSERT_NE(Address, 0);
+  EXPECT_TRUE(Cpp::Evaluate(("(__INTPTR_TYPE__)EmittedProbeAddress == " +
+                             std::to_string(Address))
+                                .c_str())
+                  .unbox<bool>());
 }
 
 TYPED_TEST(CPPINTEROP_TEST_MODE,

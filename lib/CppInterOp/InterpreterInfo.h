@@ -58,7 +58,8 @@ struct InterpreterInfo {
   // per-interpreter so a fresh interpreter's AST does not depend on
   // sibling interpreters' query history.
   unsigned OdrUseCounter = 0;
-  // Definitions successfully emitted before GetVariableOffset's first lookup.
+  // Discardable-ODR definitions that GetVariableOffset emitted itself, which
+  // it then finds without a JIT lookup that could invoke an autoloader.
   // Clear on undo so a removed JIT definition can be materialized again.
   llvm::DenseSet<const clang::VarDecl*> MaterializedODRVariables;
 
