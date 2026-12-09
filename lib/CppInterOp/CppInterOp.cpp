@@ -3824,6 +3824,10 @@ intptr_t GetVariableOffset(compat::Interpreter& I, Decl* D,
     // its definition [temp.inst]. Sema keeps the definition of an explicit
     // instantiation declaration external, except for constants.
     if (!VD->hasInit()) {
+      // The initializer may live on an already-parsed out-of-line definition
+      // (e.g. std::partial_ordering::less): prefer it, with no Sema work.
+      // Without an instantiation pattern, InstantiateVariableDefinition
+      // dereferences a null VarDecl in release builds.
       if (VarDecl* Def = VD->getDefinition(); Def && Def->hasInit()) {
         VD = Def;
       } else if (VD->getTemplateInstantiationPattern()) {
@@ -3869,6 +3873,9 @@ intptr_t GetVariableOffset(compat::Interpreter& I, Decl* D,
         if (!Emitted)
           ForceCodeGen(Def, I);
       }
+      // Leave the emitted definition to the final lookup: inside an open
+      // transaction (e.g. ROOT's) it is not committed yet, so a lookup here
+      // would miss and invoke the autoloader.
     } else if (void* address = I.getAddressOfGlobal(GD)) {
       return (intptr_t)address;
     } else if (Def && isDiscardableGVALinkage(Linkage)) {
